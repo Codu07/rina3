@@ -37,6 +37,7 @@ const SUPPORTED_PROXY_SERVICE_KEYS: &[&str] = &[
     "channel.whatsapp",
     "tool.browser",
     "tool.composio",
+    "tool.feishu_doc",
     "tool.http_request",
     "tool.pushover",
     "memory.embeddings",
@@ -199,6 +200,10 @@ pub struct Config {
     /// HTTP request tool configuration (`[http_request]`).
     #[serde(default)]
     pub http_request: HttpRequestConfig,
+
+    /// Feishu Doc tool configuration (`[feishu_doc]`).
+    #[serde(default)]
+    pub feishu_doc: FeishuDocConfig,
 
     /// Multimodal (image) handling configuration (`[multimodal]`).
     #[serde(default)]
@@ -1396,6 +1401,66 @@ impl Default for BrowserConfig {
 
 // ── HTTP request tool ───────────────────────────────────────────
 
+/// Feishu Doc tool configuration (`[feishu_doc]` section).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuDocConfig {
+    /// Enable `feishu_doc`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// App ID from the Feishu developer console.
+    #[serde(default)]
+    pub app_id: Option<String>,
+    /// App Secret from the Feishu developer console.
+    #[serde(default)]
+    pub app_secret: Option<String>,
+    /// Feishu OpenAPI base URL.
+    #[serde(default = "default_feishu_doc_base_url")]
+    pub base_url: String,
+    /// Request timeout in seconds.
+    #[serde(default = "default_feishu_doc_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Maximum number of characters returned by `read_doc`.
+    #[serde(default = "default_feishu_doc_max_read_chars")]
+    pub max_read_chars: usize,
+    /// Whether `write_doc` is permitted.
+    #[serde(default = "default_true")]
+    pub allow_write: bool,
+    /// Optional allowlist of document tokens.
+    #[serde(default)]
+    pub allowed_docs: Vec<String>,
+    /// Optional allowlist of folder tokens for create_doc.
+    #[serde(default)]
+    pub allowed_folders: Vec<String>,
+}
+
+impl Default for FeishuDocConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            app_id: None,
+            app_secret: None,
+            base_url: default_feishu_doc_base_url(),
+            timeout_secs: default_feishu_doc_timeout_secs(),
+            max_read_chars: default_feishu_doc_max_read_chars(),
+            allow_write: true,
+            allowed_docs: Vec::new(),
+            allowed_folders: Vec::new(),
+        }
+    }
+}
+
+fn default_feishu_doc_base_url() -> String {
+    "https://open.feishu.cn/open-apis".into()
+}
+
+fn default_feishu_doc_timeout_secs() -> u64 {
+    30
+}
+
+fn default_feishu_doc_max_read_chars() -> usize {
+    200_000
+}
+
 /// HTTP request tool configuration (`[http_request]` section).
 ///
 /// Deny-by-default: if `allowed_domains` is empty, all HTTP requests are rejected.
@@ -1493,12 +1558,15 @@ pub struct WebSearchConfig {
     /// Enable `web_search_tool` for web searches
     #[serde(default)]
     pub enabled: bool,
-    /// Search provider: "duckduckgo" (free, no API key) or "brave" (requires API key)
+    /// Search provider: "duckduckgo" (free, no API key), "brave" (requires API key), or "baidu" (requires API key)
     #[serde(default = "default_web_search_provider")]
     pub provider: String,
     /// Brave Search API key (required if provider is "brave")
     #[serde(default)]
     pub brave_api_key: Option<String>,
+    /// Baidu Qianfan AI Search API key (required if provider is "baidu")
+    #[serde(default)]
+    pub baidu_api_key: Option<String>,
     /// Maximum results per search (1-10)
     #[serde(default = "default_web_search_max_results")]
     pub max_results: usize,
@@ -1525,6 +1593,7 @@ impl Default for WebSearchConfig {
             enabled: false,
             provider: default_web_search_provider(),
             brave_api_key: None,
+            baidu_api_key: None,
             max_results: default_web_search_max_results(),
             timeout_secs: default_web_search_timeout_secs(),
         }
@@ -4151,6 +4220,7 @@ impl Default for Config {
             secrets: SecretsConfig::default(),
             browser: BrowserConfig::default(),
             http_request: HttpRequestConfig::default(),
+            feishu_doc: FeishuDocConfig::default(),
             multimodal: MultimodalConfig::default(),
             web_fetch: WebFetchConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -4196,10 +4266,14 @@ fn active_workspace_state_path(default_dir: &Path) -> PathBuf {
 /// Returns `true` if `path` lives under the OS temp directory.
 fn is_temp_directory(path: &Path) -> bool {
     let temp = std::env::temp_dir();
+    if path.starts_with(&temp) {
+        return true;
+    }
+
     // Canonicalize when possible to handle symlinks (macOS /var → /private/var)
     let canon_temp = temp.canonicalize().unwrap_or_else(|_| temp.clone());
     let canon_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canon_path.starts_with(&canon_temp)
+    path.starts_with(&canon_temp) || canon_path.starts_with(&canon_temp)
 }
 
 async fn load_persisted_workspace_dirs(
@@ -4248,6 +4322,22 @@ async fn load_persisted_workspace_dirs(
     } else {
         default_config_dir.join(parsed_dir)
     };
+
+    if is_temp_directory(&config_dir) {
+        tracing::warn!(
+            path = %config_dir.display(),
+            marker = %state_path.display(),
+            "Ignoring active workspace marker because it points to a temp directory"
+        );
+        if let Err(error) = fs::remove_file(&state_path).await {
+            tracing::warn!(
+                marker = %state_path.display(),
+                "Failed to remove invalid active workspace marker: {error}"
+            );
+        }
+        return Ok(None);
+    }
+
     Ok(Some((config_dir.clone(), config_dir.join("workspace"))))
 }
 
@@ -4641,6 +4731,11 @@ impl Config {
                 &mut config.composio.api_key,
                 "config.composio.api_key",
             )?;
+            decrypt_optional_secret(
+                &store,
+                &mut config.feishu_doc.app_secret,
+                "config.feishu_doc.app_secret",
+            )?;
 
             decrypt_optional_secret(
                 &store,
@@ -4652,6 +4747,12 @@ impl Config {
                 &store,
                 &mut config.web_search.brave_api_key,
                 "config.web_search.brave_api_key",
+            )?;
+
+            decrypt_optional_secret(
+                &store,
+                &mut config.web_search.baidu_api_key,
+                "config.web_search.baidu_api_key",
             )?;
 
             decrypt_optional_secret(
@@ -5410,6 +5511,16 @@ impl Config {
             }
         }
 
+        // Baidu API key: ZEROCLAW_BAIDU_API_KEY or BAIDU_API_KEY
+        if let Ok(api_key) =
+            std::env::var("ZEROCLAW_BAIDU_API_KEY").or_else(|_| std::env::var("BAIDU_API_KEY"))
+        {
+            let api_key = api_key.trim();
+            if !api_key.is_empty() {
+                self.web_search.baidu_api_key = Some(api_key.to_string());
+            }
+        }
+
         // Web search max results: ZEROCLAW_WEB_SEARCH_MAX_RESULTS or WEB_SEARCH_MAX_RESULTS
         if let Ok(max_results) = std::env::var("ZEROCLAW_WEB_SEARCH_MAX_RESULTS")
             .or_else(|_| std::env::var("WEB_SEARCH_MAX_RESULTS"))
@@ -5568,6 +5679,11 @@ impl Config {
             &mut config_to_save.composio.api_key,
             "config.composio.api_key",
         )?;
+        encrypt_optional_secret(
+            &store,
+            &mut config_to_save.feishu_doc.app_secret,
+            "config.feishu_doc.app_secret",
+        )?;
 
         encrypt_optional_secret(
             &store,
@@ -5579,6 +5695,12 @@ impl Config {
             &store,
             &mut config_to_save.web_search.brave_api_key,
             "config.web_search.brave_api_key",
+        )?;
+
+        encrypt_optional_secret(
+            &store,
+            &mut config_to_save.web_search.baidu_api_key,
+            "config.web_search.baidu_api_key",
         )?;
 
         encrypt_optional_secret(
@@ -6254,6 +6376,7 @@ default_temperature = 0.7
             secrets: SecretsConfig::default(),
             browser: BrowserConfig::default(),
             http_request: HttpRequestConfig::default(),
+            feishu_doc: FeishuDocConfig::default(),
             multimodal: MultimodalConfig::default(),
             web_fetch: WebFetchConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -6545,6 +6668,7 @@ tool_dispatcher = "xml"
             secrets: SecretsConfig::default(),
             browser: BrowserConfig::default(),
             http_request: HttpRequestConfig::default(),
+            feishu_doc: FeishuDocConfig::default(),
             multimodal: MultimodalConfig::default(),
             web_fetch: WebFetchConfig::default(),
             web_search: WebSearchConfig::default(),
@@ -6593,8 +6717,10 @@ tool_dispatcher = "xml"
         config.config_path = dir.join("config.toml");
         config.api_key = Some("root-credential".into());
         config.composio.api_key = Some("composio-credential".into());
+        config.feishu_doc.app_secret = Some("feishu-doc-secret".into());
         config.browser.computer_use.api_key = Some("browser-credential".into());
         config.web_search.brave_api_key = Some("brave-credential".into());
+        config.web_search.baidu_api_key = Some("baidu-credential".into());
         config.storage.provider.config.db_url = Some("postgres://user:pw@host/db".into());
         config.channels_config.feishu = Some(FeishuConfig {
             app_id: "cli_feishu_123".into(),
@@ -6642,6 +6768,15 @@ tool_dispatcher = "xml"
             "composio-credential"
         );
 
+        let feishu_doc_encrypted = stored.feishu_doc.app_secret.as_deref().unwrap();
+        assert!(crate::security::SecretStore::is_encrypted(
+            feishu_doc_encrypted
+        ));
+        assert_eq!(
+            store.decrypt(feishu_doc_encrypted).unwrap(),
+            "feishu-doc-secret"
+        );
+
         let browser_encrypted = stored.browser.computer_use.api_key.as_deref().unwrap();
         assert!(crate::security::SecretStore::is_encrypted(
             browser_encrypted
@@ -6658,6 +6793,15 @@ tool_dispatcher = "xml"
         assert_eq!(
             store.decrypt(web_search_encrypted).unwrap(),
             "brave-credential"
+        );
+
+        let baidu_search_encrypted = stored.web_search.baidu_api_key.as_deref().unwrap();
+        assert!(crate::security::SecretStore::is_encrypted(
+            baidu_search_encrypted
+        ));
+        assert_eq!(
+            store.decrypt(baidu_search_encrypted).unwrap(),
+            "baidu-credential"
         );
 
         let worker = stored.agents.get("worker").unwrap();
@@ -7372,6 +7516,59 @@ enable = true
         assert_eq!(parsed.entity_id, "default");
     }
 
+    #[test]
+    async fn feishu_doc_config_default_disabled() {
+        let c = FeishuDocConfig::default();
+        assert!(!c.enabled);
+        assert!(c.app_id.is_none());
+        assert!(c.app_secret.is_none());
+        assert_eq!(c.base_url, "https://open.feishu.cn/open-apis");
+        assert_eq!(c.timeout_secs, 30);
+        assert_eq!(c.max_read_chars, 200_000);
+        assert!(c.allow_write);
+        assert!(c.allowed_docs.is_empty());
+        assert!(c.allowed_folders.is_empty());
+    }
+
+    #[test]
+    async fn feishu_doc_config_serde_roundtrip() {
+        let c = FeishuDocConfig {
+            enabled: true,
+            app_id: Some("cli_123".into()),
+            app_secret: Some("secret_123".into()),
+            base_url: "https://open.feishu.cn/open-apis".into(),
+            timeout_secs: 15,
+            max_read_chars: 4096,
+            allow_write: false,
+            allowed_docs: vec!["doccn123".into()],
+            allowed_folders: vec!["fldcn123".into()],
+        };
+        let toml_str = toml::to_string(&c).unwrap();
+        let parsed: FeishuDocConfig = toml::from_str(&toml_str).unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.app_id.as_deref(), Some("cli_123"));
+        assert_eq!(parsed.app_secret.as_deref(), Some("secret_123"));
+        assert_eq!(parsed.timeout_secs, 15);
+        assert_eq!(parsed.max_read_chars, 4096);
+        assert!(!parsed.allow_write);
+        assert_eq!(parsed.allowed_docs, vec!["doccn123"]);
+        assert_eq!(parsed.allowed_folders, vec!["fldcn123"]);
+    }
+
+    #[test]
+    async fn feishu_doc_config_backward_compat_missing_section() {
+        let minimal = r#"
+workspace_dir = "/tmp/ws"
+config_path = "/tmp/config.toml"
+default_temperature = 0.7
+"#;
+        let parsed: Config = toml::from_str(minimal).unwrap();
+        assert!(!parsed.feishu_doc.enabled);
+        assert!(parsed.feishu_doc.app_id.is_none());
+        assert!(parsed.feishu_doc.app_secret.is_none());
+        assert!(parsed.feishu_doc.allow_write);
+    }
+
     // ══════════════════════════════════════════════════════════
     // SECRETS CONFIG TESTS
     // ══════════════════════════════════════════════════════════
@@ -7409,6 +7606,8 @@ default_temperature = 0.7
         let c = Config::default();
         assert!(!c.composio.enabled);
         assert!(c.composio.api_key.is_none());
+        assert!(!c.feishu_doc.enabled);
+        assert!(c.feishu_doc.app_secret.is_none());
         assert!(c.secrets.encrypt);
         assert!(!c.browser.enabled);
         assert!(c.browser.allowed_domains.is_empty());
@@ -7983,11 +8182,17 @@ requires_openai_auth = true
         let _env_guard = env_override_lock().await;
         let default_config_dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let default_workspace_dir = default_config_dir.join("workspace");
-        let marker_config_dir = default_config_dir.join("profiles").join("alpha");
+        let marker_root = std::env::current_dir()
+            .unwrap()
+            .join(".tmp")
+            .join("zeroclaw-marker-tests")
+            .join(uuid::Uuid::new_v4().to_string());
+        let marker_config_dir = marker_root.join("profiles").join("alpha");
         let state_path = default_config_dir.join(ACTIVE_WORKSPACE_STATE_FILE);
 
         std::env::remove_var("ZEROCLAW_WORKSPACE");
         fs::create_dir_all(&default_config_dir).await.unwrap();
+        fs::create_dir_all(&marker_config_dir).await.unwrap();
         let state = ActiveWorkspaceState {
             config_dir: marker_config_dir.to_string_lossy().into_owned(),
         };
@@ -8005,6 +8210,40 @@ requires_openai_auth = true
         assert_eq!(resolved_workspace_dir, marker_config_dir.join("workspace"));
 
         let _ = fs::remove_dir_all(default_config_dir).await;
+        let _ = fs::remove_dir_all(marker_root).await;
+    }
+
+    #[test]
+    async fn resolve_runtime_config_dirs_ignores_temp_active_workspace_marker() {
+        let _env_guard = env_override_lock().await;
+        let home_root =
+            std::env::temp_dir().join(format!("zeroclaw_test_home_{}", uuid::Uuid::new_v4()));
+        let default_config_dir = home_root.join(".zeroclaw");
+        let default_workspace_dir = default_config_dir.join("workspace");
+        let marker_config_dir =
+            std::env::temp_dir().join(format!(".tmpzeroclaw-marker-{}", uuid::Uuid::new_v4()));
+        let state_path = default_config_dir.join(ACTIVE_WORKSPACE_STATE_FILE);
+
+        std::env::remove_var("ZEROCLAW_WORKSPACE");
+        fs::create_dir_all(&default_config_dir).await.unwrap();
+        let state = ActiveWorkspaceState {
+            config_dir: marker_config_dir.to_string_lossy().into_owned(),
+        };
+        fs::write(&state_path, toml::to_string(&state).unwrap())
+            .await
+            .unwrap();
+
+        let (config_dir, resolved_workspace_dir, source) =
+            resolve_runtime_config_dirs(&default_config_dir, &default_workspace_dir)
+                .await
+                .unwrap();
+
+        assert_eq!(source, ConfigResolutionSource::DefaultConfigDir);
+        assert_eq!(config_dir, default_config_dir);
+        assert_eq!(resolved_workspace_dir, default_workspace_dir);
+        assert!(!state_path.exists());
+
+        let _ = fs::remove_dir_all(home_root).await;
     }
 
     #[test]
@@ -8414,6 +8653,7 @@ default_model = "legacy-model"
         std::env::set_var("WEB_SEARCH_MAX_RESULTS", "7");
         std::env::set_var("WEB_SEARCH_TIMEOUT_SECS", "20");
         std::env::set_var("BRAVE_API_KEY", "brave-test-key");
+        std::env::set_var("BAIDU_API_KEY", "baidu-test-key");
 
         config.apply_env_overrides();
 
@@ -8425,12 +8665,17 @@ default_model = "legacy-model"
             config.web_search.brave_api_key.as_deref(),
             Some("brave-test-key")
         );
+        assert_eq!(
+            config.web_search.baidu_api_key.as_deref(),
+            Some("baidu-test-key")
+        );
 
         std::env::remove_var("WEB_SEARCH_ENABLED");
         std::env::remove_var("WEB_SEARCH_PROVIDER");
         std::env::remove_var("WEB_SEARCH_MAX_RESULTS");
         std::env::remove_var("WEB_SEARCH_TIMEOUT_SECS");
         std::env::remove_var("BRAVE_API_KEY");
+        std::env::remove_var("BAIDU_API_KEY");
     }
 
     #[test]

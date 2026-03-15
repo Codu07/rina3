@@ -113,28 +113,18 @@ impl Observer for ChannelNotifyObserver {
                 Some(args) if !args.is_empty() => {
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(args) {
                         if let Some(cmd) = v.get("command").and_then(|c| c.as_str()) {
-                            format!(": `{}`", if cmd.len() > 200 { &cmd[..200] } else { cmd })
+                            format!(": `{}`", truncate_with_ellipsis(cmd, 200))
                         } else if let Some(q) = v.get("query").and_then(|c| c.as_str()) {
-                            format!(": {}", if q.len() > 200 { &q[..200] } else { q })
+                            format!(": {}", truncate_with_ellipsis(q, 200))
                         } else if let Some(p) = v.get("path").and_then(|c| c.as_str()) {
                             format!(": {p}")
                         } else if let Some(u) = v.get("url").and_then(|c| c.as_str()) {
                             format!(": {u}")
                         } else {
-                            let s = args.to_string();
-                            if s.len() > 120 {
-                                format!(": {}…", &s[..120])
-                            } else {
-                                format!(": {s}")
-                            }
+                            format!(": {}", truncate_with_ellipsis(args, 120))
                         }
                     } else {
-                        let s = args.to_string();
-                        if s.len() > 120 {
-                            format!(": {}…", &s[..120])
-                        } else {
-                            format!(": {s}")
-                        }
+                        format!(": {}", truncate_with_ellipsis(args, 120))
                     }
                 }
                 _ => String::new(),
@@ -3224,13 +3214,19 @@ fn collect_configured_channels(
                 );
                 channels.push(ConfiguredChannel {
                     display_name: "Feishu",
-                    channel: Arc::new(LarkChannel::from_config(lk)),
+                    channel: Arc::new(
+                        LarkChannel::from_config(lk)
+                            .with_workspace_dir(config.workspace_dir.clone()),
+                    ),
                 });
             }
         } else {
             channels.push(ConfiguredChannel {
                 display_name: "Lark",
-                channel: Arc::new(LarkChannel::from_lark_config(lk)),
+                channel: Arc::new(
+                    LarkChannel::from_lark_config(lk)
+                        .with_workspace_dir(config.workspace_dir.clone()),
+                ),
             });
         }
     }
@@ -3239,7 +3235,10 @@ fn collect_configured_channels(
     if let Some(ref fs) = config.channels_config.feishu {
         channels.push(ConfiguredChannel {
             display_name: "Feishu",
-            channel: Arc::new(LarkChannel::from_feishu_config(fs)),
+            channel: Arc::new(
+                LarkChannel::from_feishu_config(fs)
+                    .with_workspace_dir(config.workspace_dir.clone()),
+            ),
         });
     }
 
@@ -6575,6 +6574,34 @@ Mon Feb 20
 
         let summary = extract_tool_context_summary(&history, 1);
         assert_eq!(summary, "[Used tools: fresh_tool]");
+    }
+
+    #[tokio::test]
+    async fn channel_notify_observer_truncates_multibyte_tool_arguments_without_panicking() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let observer = ChannelNotifyObserver {
+            inner: Arc::new(NoopObserver),
+            tx,
+            tools_used: AtomicBool::new(false),
+        };
+        let long_report = format!(
+            "# ETF市场表现报告（截至2026年3月）\n\n## 一、2025年度ETF表现回顾\n### 🏆 年度冠军\n{}",
+            "军".repeat(80)
+        );
+        let args = serde_json::json!({
+            "content": long_report
+        })
+        .to_string();
+
+        observer.record_event(&ObserverEvent::ToolCallStart {
+            tool: "web_search".to_string(),
+            arguments: Some(args),
+        });
+
+        let sent = rx.recv().await.expect("notification should be sent");
+        assert!(sent.starts_with("🔧 `web_search`: "));
+        assert!(sent.ends_with("..."));
+        assert!(sent.contains("ETF市场表现报告"));
     }
 
     #[test]

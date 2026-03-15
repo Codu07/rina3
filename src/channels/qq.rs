@@ -4,6 +4,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -92,6 +93,9 @@ fn compose_message_content(payload: &serde_json::Value) -> Option<String> {
 
 /// Deduplication set capacity — evict half of entries when full.
 const DEDUP_CAPACITY: usize = 10_000;
+/// Consider the gateway stale when we have neither inbound events nor heartbeat
+/// acknowledgements for roughly two heartbeat windows.
+const QQ_MIN_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// QQ Official Bot channel — uses Tencent's official QQ Bot API with
 /// OAuth2 authentication and a Discord-like WebSocket gateway protocol.
@@ -310,12 +314,22 @@ impl Channel for QQChannel {
         let (ws_stream, _) = tokio_tungstenite::connect_async(&gw_url).await?;
         let (mut write, mut read) = ws_stream.split();
 
-        // Read Hello (opcode 10)
-        let hello = read
-            .next()
-            .await
-            .ok_or(anyhow::anyhow!("QQ: no hello frame"))??;
-        let hello_data: serde_json::Value = serde_json::from_str(&hello.to_string())?;
+        // Read Hello (opcode 10), while still responding to websocket control frames.
+        let hello = loop {
+            match read.next().await {
+                Some(Ok(Message::Text(text))) => break text,
+                Some(Ok(Message::Ping(payload))) => {
+                    write.send(Message::Pong(payload)).await?;
+                }
+                Some(Ok(Message::Pong(_))) => continue,
+                Some(Ok(Message::Close(_))) | None => {
+                    anyhow::bail!("QQ: websocket closed before hello");
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => return Err(e.into()),
+            }
+        };
+        let hello_data: serde_json::Value = serde_json::from_str(hello.as_ref())?;
         let heartbeat_interval = hello_data
             .get("d")
             .and_then(|d| d.get("heartbeat_interval"))
@@ -344,23 +358,22 @@ impl Channel for QQChannel {
         tracing::info!("QQ: connected and identified");
 
         let mut sequence: i64 = -1;
+        let mut last_recv = Instant::now();
+        let mut awaiting_heartbeat_ack = false;
+        let mut last_heartbeat_sent_at: Option<Instant> = None;
+        let heartbeat_timeout = Duration::from_millis(heartbeat_interval)
+            .saturating_mul(2)
+            .max(QQ_MIN_HEARTBEAT_TIMEOUT);
 
-        // Spawn heartbeat timer
-        let (hb_tx, mut hb_rx) = tokio::sync::mpsc::channel::<()>(1);
-        let hb_interval = heartbeat_interval;
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(hb_interval));
-            loop {
-                interval.tick().await;
-                if hb_tx.send(()).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let mut heartbeat_tick = tokio::time::interval(Duration::from_millis(heartbeat_interval));
+        heartbeat_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut timeout_check = tokio::time::interval(Duration::from_secs(5));
+        timeout_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
-                _ = hb_rx.recv() => {
+                _ = heartbeat_tick.tick() => {
                     let d = if sequence >= 0 { json!(sequence) } else { json!(null) };
                     let hb = json!({"op": 1, "d": d});
                     if write
@@ -370,12 +383,45 @@ impl Channel for QQChannel {
                     {
                         break;
                     }
+                    awaiting_heartbeat_ack = true;
+                    last_heartbeat_sent_at = Some(Instant::now());
+                }
+                _ = timeout_check.tick() => {
+                    if awaiting_heartbeat_ack
+                        && last_heartbeat_sent_at
+                            .is_some_and(|sent_at| sent_at.elapsed() > heartbeat_timeout)
+                    {
+                        tracing::warn!("QQ: heartbeat ack timeout, reconnecting");
+                        break;
+                    }
+                    if last_recv.elapsed() > heartbeat_timeout {
+                        tracing::warn!("QQ: heartbeat timeout, reconnecting");
+                        break;
+                    }
                 }
                 msg = read.next() => {
                     let msg = match msg {
-                        Some(Ok(Message::Text(t))) => t,
+                        Some(Ok(Message::Text(t))) => {
+                            last_recv = Instant::now();
+                            t
+                        }
+                        Some(Ok(Message::Ping(payload))) => {
+                            last_recv = Instant::now();
+                            if write.send(Message::Pong(payload)).await.is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                        Some(Ok(Message::Pong(_))) => {
+                            last_recv = Instant::now();
+                            continue;
+                        }
                         Some(Ok(Message::Close(_))) | None => break,
-                        _ => continue,
+                        Some(Ok(_)) => continue,
+                        Some(Err(e)) => {
+                            tracing::warn!("QQ: websocket read failed: {e}");
+                            break;
+                        }
                     };
 
                     let event: serde_json::Value = match serde_json::from_str(msg.as_ref()) {
@@ -402,6 +448,13 @@ impl Channel for QQChannel {
                             {
                                 break;
                             }
+                            awaiting_heartbeat_ack = true;
+                            continue;
+                        }
+                        // Heartbeat ACK
+                        11 => {
+                            awaiting_heartbeat_ack = false;
+                            last_heartbeat_sent_at = None;
                             continue;
                         }
                         // Reconnect

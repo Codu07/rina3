@@ -218,6 +218,10 @@ fn truncate_tool_args_for_progress(name: &str, args: &serde_json::Value, max_len
     }
 }
 
+fn summarize_tool_call_arguments(args: &serde_json::Value, max_chars: usize) -> String {
+    truncate_with_ellipsis(&args.to_string(), max_chars)
+}
+
 /// Convert a tool registry to OpenAI function-calling format for native tool support.
 fn tools_to_openai_format(tools_registry: &[Box<dyn Tool>]) -> Vec<serde_json::Value> {
     tools_registry
@@ -2112,14 +2116,7 @@ async fn execute_one_tool(
     observer: &dyn Observer,
     cancellation_token: Option<&CancellationToken>,
 ) -> Result<ToolExecutionOutcome> {
-    let args_summary = {
-        let raw = call_arguments.to_string();
-        if raw.len() > 300 {
-            format!("{}…", &raw[..300])
-        } else {
-            raw
-        }
-    };
+    let args_summary = summarize_tool_call_arguments(&call_arguments, 300);
     observer.record_event(&ObserverEvent::ToolCallStart {
         tool: call_name.to_string(),
         arguments: Some(args_summary),
@@ -5904,6 +5901,20 @@ browser_open/url>https://example.com"#;
         let (_text, calls) = parse_tool_calls(response);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "echo");
+    }
+
+    #[test]
+    fn summarize_tool_call_arguments_truncates_multibyte_json_without_panicking() {
+        let args = serde_json::json!({
+            "content": format!(
+                "# 📊 2026年ETF投资报告：值得关注的ETF精选\n\n### 关键结论\n{}",
+                "比".repeat(320)
+            )
+        });
+
+        let summary = summarize_tool_call_arguments(&args, 300);
+        assert!(summary.contains("2026年ETF投资报告"));
+        assert!(summary.ends_with("..."));
     }
 
     #[test]

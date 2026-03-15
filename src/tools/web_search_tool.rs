@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Web search tool for searching the internet.
-/// Supports multiple providers: DuckDuckGo (free), Brave (requires API key).
+/// Supports multiple providers: DuckDuckGo (free), Brave (requires API key),
+/// and Baidu Qianfan AI Search (requires API key).
 ///
 /// The Brave API key is resolved lazily at execution time: if the boot-time key
 /// is missing or still encrypted, the tool re-reads `config.toml`, decrypts the
@@ -16,6 +17,8 @@ pub struct WebSearchTool {
     provider: String,
     /// Boot-time key snapshot (may be `None` if not yet configured at startup).
     boot_brave_api_key: Option<String>,
+    /// Boot-time key snapshot (may be `None` if not yet configured at startup).
+    boot_baidu_api_key: Option<String>,
     max_results: usize,
     timeout_secs: u64,
     /// Path to `config.toml` for lazy re-read of keys at execution time.
@@ -28,12 +31,14 @@ impl WebSearchTool {
     pub fn new(
         provider: String,
         brave_api_key: Option<String>,
+        baidu_api_key: Option<String>,
         max_results: usize,
         timeout_secs: u64,
     ) -> Self {
         Self {
             provider: provider.trim().to_lowercase(),
             boot_brave_api_key: brave_api_key,
+            boot_baidu_api_key: baidu_api_key,
             max_results: max_results.clamp(1, 10),
             timeout_secs: timeout_secs.max(1),
             config_path: PathBuf::new(),
@@ -49,6 +54,7 @@ impl WebSearchTool {
     pub fn new_with_config(
         provider: String,
         brave_api_key: Option<String>,
+        baidu_api_key: Option<String>,
         max_results: usize,
         timeout_secs: u64,
         config_path: PathBuf,
@@ -57,6 +63,7 @@ impl WebSearchTool {
         Self {
             provider: provider.trim().to_lowercase(),
             boot_brave_api_key: brave_api_key,
+            boot_baidu_api_key: baidu_api_key,
             max_results: max_results.clamp(1, 10),
             timeout_secs: timeout_secs.max(1),
             config_path,
@@ -68,38 +75,72 @@ impl WebSearchTool {
     /// back to a fresh config read + decryption when the boot-time value is
     /// absent.
     fn resolve_brave_api_key(&self) -> anyhow::Result<String> {
+        self.resolve_provider_api_key(
+            self.boot_brave_api_key.as_ref(),
+            |config| config.web_search.brave_api_key,
+            "Brave API key not configured",
+        )
+    }
+
+    /// Resolve the Baidu API key, preferring the boot-time value but falling
+    /// back to a fresh config read + decryption when the boot-time value is
+    /// absent.
+    fn resolve_baidu_api_key(&self) -> anyhow::Result<String> {
+        self.resolve_provider_api_key(
+            self.boot_baidu_api_key.as_ref(),
+            |config| config.web_search.baidu_api_key,
+            "Baidu API key not configured",
+        )
+    }
+
+    fn resolve_provider_api_key<F>(
+        &self,
+        boot_api_key: Option<&String>,
+        get_key: F,
+        missing_message: &str,
+    ) -> anyhow::Result<String>
+    where
+        F: Fn(crate::config::Config) -> Option<String>,
+    {
         // Fast path: boot-time key is present and usable (not an encrypted blob).
-        if let Some(ref key) = self.boot_brave_api_key {
+        if let Some(key) = boot_api_key {
             if !key.is_empty() && !crate::security::SecretStore::is_encrypted(key) {
                 return Ok(key.clone());
             }
         }
 
         // Slow path: re-read config.toml to pick up keys set/rotated after boot.
-        self.reload_brave_api_key()
+        self.reload_provider_api_key(get_key, missing_message)
     }
 
-    /// Re-read `config.toml` and decrypt `[web_search] brave_api_key`.
-    fn reload_brave_api_key(&self) -> anyhow::Result<String> {
+    /// Re-read `config.toml` and decrypt the selected provider API key.
+    fn reload_provider_api_key<F>(
+        &self,
+        get_key: F,
+        missing_message: &str,
+    ) -> anyhow::Result<String>
+    where
+        F: Fn(crate::config::Config) -> Option<String>,
+    {
+        let missing_message = missing_message.to_string();
+
         let contents = std::fs::read_to_string(&self.config_path).map_err(|e| {
             anyhow::anyhow!(
-                "Failed to read config file {} for Brave API key: {e}",
+                "Failed to read config file {} for web search API key: {e}",
                 self.config_path.display()
             )
         })?;
 
         let config: crate::config::Config = toml::from_str(&contents).map_err(|e| {
             anyhow::anyhow!(
-                "Failed to parse config file {} for Brave API key: {e}",
+                "Failed to parse config file {} for web search API key: {e}",
                 self.config_path.display()
             )
         })?;
 
-        let raw_key = config
-            .web_search
-            .brave_api_key
+        let raw_key = get_key(config)
             .filter(|k| !k.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Brave API key not configured"))?;
+            .ok_or_else(|| anyhow::anyhow!(missing_message.clone()))?;
 
         // Decrypt if necessary.
         if crate::security::SecretStore::is_encrypted(&raw_key) {
@@ -107,7 +148,7 @@ impl WebSearchTool {
             let store = crate::security::SecretStore::new(zeroclaw_dir, self.secrets_encrypt);
             let plaintext = store.decrypt(&raw_key)?;
             if plaintext.is_empty() {
-                anyhow::bail!("Brave API key not configured (decrypted value is empty)");
+                anyhow::bail!("{missing_message} (decrypted value is empty)");
             }
             Ok(plaintext)
         } else {
@@ -213,6 +254,41 @@ impl WebSearchTool {
         self.parse_brave_results(&json, query)
     }
 
+    async fn search_baidu(&self, query: &str) -> anyhow::Result<String> {
+        let api_key = self.resolve_baidu_api_key()?;
+
+        let payload = json!({
+            "messages": [{
+                "content": query,
+                "role": "user"
+            }],
+            "search_source": "baidu_search_v2",
+            "resource_type_filter": [{
+                "type": "web",
+                "top_k": self.max_results
+            }]
+        });
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(self.timeout_secs))
+            .build()?;
+
+        let response = client
+            .post("https://qianfan.baidubce.com/v2/ai_search/web_search")
+            .header("Authorization", format!("Bearer {api_key}"))
+            .header("Content-Type", "application/json")
+            .json(&payload)
+            .send()
+            .await?;
+
+        if !response.status().is_success() {
+            anyhow::bail!("Baidu search failed with status: {}", response.status());
+        }
+
+        let json: serde_json::Value = response.json().await?;
+        self.parse_baidu_results(&json, query)
+    }
+
     fn parse_brave_results(&self, json: &serde_json::Value, query: &str) -> anyhow::Result<String> {
         let results = json
             .get("web")
@@ -241,6 +317,44 @@ impl WebSearchTool {
             lines.push(format!("   {}", url));
             if !description.is_empty() {
                 lines.push(format!("   {}", description));
+            }
+        }
+
+        Ok(lines.join("\n"))
+    }
+
+    fn parse_baidu_results(&self, json: &serde_json::Value, query: &str) -> anyhow::Result<String> {
+        let results = json
+            .get("references")
+            .and_then(|r| r.as_array())
+            .ok_or_else(|| anyhow::anyhow!("Invalid Baidu API response"))?;
+
+        if results.is_empty() {
+            return Ok(format!("No results found for: {}", query));
+        }
+
+        let mut lines = vec![format!("Search results for: {} (via Baidu)", query)];
+
+        for (i, result) in results.iter().take(self.max_results).enumerate() {
+            let title = result
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("No title");
+            let url = result.get("url").and_then(|u| u.as_str()).unwrap_or("");
+            let content = result
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("")
+                .replace(['\u{0004}', '\u{0005}'], "");
+            let date = result.get("date").and_then(|d| d.as_str()).unwrap_or("");
+
+            lines.push(format!("{}. {}", i + 1, title));
+            lines.push(format!("   {}", url));
+            if !date.is_empty() {
+                lines.push(format!("   Date: {}", date));
+            }
+            if !content.trim().is_empty() {
+                lines.push(format!("   {}", content.trim()));
             }
         }
 
@@ -303,8 +417,9 @@ impl Tool for WebSearchTool {
         let result = match self.provider.as_str() {
             "duckduckgo" | "ddg" => self.search_duckduckgo(query).await?,
             "brave" => self.search_brave(query).await?,
+            "baidu" => self.search_baidu(query).await?,
             _ => anyhow::bail!(
-                "Unknown search provider: '{}'. Set tools.web_search.provider to 'duckduckgo' or 'brave' in config.toml",
+                "Unknown search provider: '{}'. Set tools.web_search.provider to 'duckduckgo', 'brave', or 'baidu' in config.toml",
                 self.provider
             ),
         };
@@ -323,19 +438,19 @@ mod tests {
 
     #[test]
     fn test_tool_name() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         assert_eq!(tool.name(), "web_search_tool");
     }
 
     #[test]
     fn test_tool_description() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         assert!(tool.description().contains("Search the web"));
     }
 
     #[test]
     fn test_parameters_schema() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let schema = tool.parameters_schema();
         assert_eq!(schema["type"], "object");
         assert!(schema["properties"]["query"].is_object());
@@ -349,7 +464,7 @@ mod tests {
 
     #[test]
     fn test_parse_duckduckgo_results_empty() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let result = tool
             .parse_duckduckgo_results("<html>No results here</html>", "test")
             .unwrap();
@@ -358,7 +473,7 @@ mod tests {
 
     #[test]
     fn test_parse_duckduckgo_results_with_data() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let html = r#"
             <a class="result__a" href="https://example.com">Example Title</a>
             <a class="result__snippet">This is a description</a>
@@ -370,7 +485,7 @@ mod tests {
 
     #[test]
     fn test_parse_duckduckgo_results_decodes_redirect_url() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let html = r#"
             <a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpath%3Fa%3D1&amp;rut=test">Example Title</a>
             <a class="result__snippet">This is a description</a>
@@ -382,7 +497,7 @@ mod tests {
 
     #[test]
     fn test_constructor_clamps_web_search_limits() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 0, 0);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 0, 0);
         let html = r#"
             <a class="result__a" href="https://example.com">Example Title</a>
             <a class="result__snippet">This is a description</a>
@@ -393,21 +508,29 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_missing_query() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let result = tool.execute(json!({})).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_execute_empty_query() {
-        let tool = WebSearchTool::new("duckduckgo".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("duckduckgo".to_string(), None, None, 5, 15);
         let result = tool.execute(json!({"query": ""})).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_execute_brave_without_api_key() {
-        let tool = WebSearchTool::new("brave".to_string(), None, 5, 15);
+        let tool = WebSearchTool::new("brave".to_string(), None, None, 5, 15);
+        let result = tool.execute(json!({"query": "test"})).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("API key"));
+    }
+
+    #[tokio::test]
+    async fn test_execute_baidu_without_api_key() {
+        let tool = WebSearchTool::new("baidu".to_string(), None, None, 5, 15);
         let result = tool.execute(json!({"query": "test"})).await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("API key"));
@@ -418,6 +541,7 @@ mod tests {
         let tool = WebSearchTool::new(
             "brave".to_string(),
             Some("sk-plaintext-key".to_string()),
+            None,
             5,
             15,
         );
@@ -436,8 +560,15 @@ mod tests {
         .unwrap();
 
         // No boot key -- forces reload from config
-        let tool =
-            WebSearchTool::new_with_config("brave".to_string(), None, 5, 15, config_path, false);
+        let tool = WebSearchTool::new_with_config(
+            "brave".to_string(),
+            None,
+            None,
+            5,
+            15,
+            config_path,
+            false,
+        );
         let key = tool.resolve_brave_api_key().unwrap();
         assert_eq!(key, "fresh-key-from-disk");
     }
@@ -459,6 +590,7 @@ mod tests {
         let tool = WebSearchTool::new_with_config(
             "brave".to_string(),
             Some(encrypted),
+            None,
             5,
             15,
             config_path,
@@ -479,6 +611,7 @@ mod tests {
         let tool = WebSearchTool::new_with_config(
             "brave".to_string(),
             None,
+            None,
             5,
             15,
             config_path.clone(),
@@ -498,5 +631,42 @@ mod tests {
         // Now should succeed with the updated key
         let key = tool.resolve_brave_api_key().unwrap();
         assert_eq!(key, "runtime-updated-key");
+    }
+
+    #[test]
+    fn test_resolve_baidu_api_key_uses_boot_key() {
+        let tool = WebSearchTool::new(
+            "baidu".to_string(),
+            None,
+            Some("baidu-plaintext-key".to_string()),
+            5,
+            15,
+        );
+        let key = tool.resolve_baidu_api_key().unwrap();
+        assert_eq!(key, "baidu-plaintext-key");
+    }
+
+    #[test]
+    fn test_parse_baidu_results_with_data() {
+        let tool = WebSearchTool::new("baidu".to_string(), None, None, 5, 15);
+        let result = tool
+            .parse_baidu_results(
+                &json!({
+                    "references": [{
+                        "title": "Weather Beijing",
+                        "url": "https://example.com/weather",
+                        "date": "2025-05-23 00:00:00",
+                        "content": "Sunny\u{0004} and warm\u{0005}."
+                    }]
+                }),
+                "beijing weather",
+            )
+            .unwrap();
+
+        assert!(result.contains("via Baidu"));
+        assert!(result.contains("Weather Beijing"));
+        assert!(result.contains("https://example.com/weather"));
+        assert!(result.contains("Date: 2025-05-23 00:00:00"));
+        assert!(result.contains("Sunny and warm."));
     }
 }

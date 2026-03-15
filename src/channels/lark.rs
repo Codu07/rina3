@@ -3,8 +3,10 @@ use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
@@ -14,38 +16,10 @@ const FEISHU_WS_BASE_URL: &str = "https://open.feishu.cn";
 const LARK_BASE_URL: &str = "https://open.larksuite.com/open-apis";
 const LARK_WS_BASE_URL: &str = "https://open.larksuite.com";
 
-const LARK_ACK_REACTIONS_ZH_CN: &[&str] = &[
-    "OK", "JIAYI", "APPLAUSE", "THUMBSUP", "MUSCLE", "SMILE", "DONE",
-];
-const LARK_ACK_REACTIONS_ZH_TW: &[&str] = &[
-    "OK",
-    "JIAYI",
-    "APPLAUSE",
-    "THUMBSUP",
-    "FINGERHEART",
-    "SMILE",
-    "DONE",
-];
-const LARK_ACK_REACTIONS_EN: &[&str] = &[
-    "OK",
-    "THUMBSUP",
-    "THANKS",
-    "MUSCLE",
-    "FINGERHEART",
-    "APPLAUSE",
-    "SMILE",
-    "DONE",
-];
-const LARK_ACK_REACTIONS_JA: &[&str] = &[
-    "OK",
-    "THUMBSUP",
-    "THANKS",
-    "MUSCLE",
-    "FINGERHEART",
-    "APPLAUSE",
-    "SMILE",
-    "DONE",
-];
+const LARK_ACK_REACTIONS_ZH_CN: &[&str] = &["Typing"];
+const LARK_ACK_REACTIONS_ZH_TW: &[&str] = &["Typing"];
+const LARK_ACK_REACTIONS_EN: &[&str] = &["Typing"];
+const LARK_ACK_REACTIONS_JA: &[&str] = &["Typing"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LarkAckLocale {
@@ -80,6 +54,13 @@ impl LarkPlatform {
         match self {
             Self::Lark => "en",
             Self::Feishu => "zh",
+        }
+    }
+
+    fn post_locale_key(self) -> &'static str {
+        match self {
+            Self::Lark => "en_us",
+            Self::Feishu => "zh_cn",
         }
     }
 
@@ -216,6 +197,44 @@ const LARK_TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(120);
 const LARK_DEFAULT_TOKEN_TTL: Duration = Duration::from_secs(7200);
 /// Feishu/Lark API business code for expired/invalid tenant access token.
 const LARK_INVALID_ACCESS_TOKEN_CODE: i64 = 99_991_663;
+const LARK_ATTACHMENT_SAVE_SUBDIR: &str = "temp_files";
+const LARK_ATTACHMENT_FILENAME_MAX_CHARS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LarkIncomingAttachmentKind {
+    Image,
+    File,
+}
+
+impl LarkIncomingAttachmentKind {
+    fn resource_type(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::File => "file",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Image => "图片",
+            Self::File => "文件",
+        }
+    }
+
+    fn default_extension(self) -> &'static str {
+        match self {
+            Self::Image => "png",
+            Self::File => "bin",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LarkIncomingAttachment {
+    kind: LarkIncomingAttachmentKind,
+    file_key: String,
+    file_name: Option<String>,
+}
 
 /// Returns true when the WebSocket frame indicates live traffic that should
 /// refresh the heartbeat watchdog.
@@ -304,6 +323,7 @@ pub struct LarkChannel {
     tenant_token: Arc<RwLock<Option<CachedTenantToken>>>,
     /// Dedup set: WS message_ids seen in last ~30 min to prevent double-dispatch
     ws_seen_ids: Arc<RwLock<HashMap<String, Instant>>>,
+    workspace_dir: Option<PathBuf>,
 }
 
 impl LarkChannel {
@@ -347,7 +367,13 @@ impl LarkChannel {
             receive_mode: crate::config::schema::LarkReceiveMode::default(),
             tenant_token: Arc::new(RwLock::new(None)),
             ws_seen_ids: Arc::new(RwLock::new(HashMap::new())),
+            workspace_dir: None,
         }
+    }
+
+    pub fn with_workspace_dir(mut self, dir: PathBuf) -> Self {
+        self.workspace_dir = Some(dir);
+        self
     }
 
     /// Build from `LarkConfig` using legacy compatibility:
@@ -429,6 +455,60 @@ impl LarkChannel {
 
     fn send_message_url(&self) -> String {
         format!("{}/im/v1/messages?receive_id_type=chat_id", self.api_base())
+    }
+
+    fn message_resource_url(
+        &self,
+        message_id: &str,
+        file_key: &str,
+        resource_type: &str,
+    ) -> String {
+        format!(
+            "{}/im/v1/messages/{message_id}/resources/{file_key}?type={resource_type}",
+            self.api_base()
+        )
+    }
+
+    fn build_message_body(&self, recipient: &str, content: &str) -> serde_json::Value {
+        if should_send_as_post(content) {
+            let mut paragraphs = Vec::new();
+
+            for line in content.lines() {
+                if line.is_empty() {
+                    continue;
+                }
+
+                paragraphs.push(serde_json::json!([
+                    { "tag": "text", "text": line }
+                ]));
+            }
+
+            if paragraphs.is_empty() {
+                paragraphs.push(serde_json::json!([
+                    { "tag": "text", "text": content }
+                ]));
+            }
+
+            let post = serde_json::json!({
+                self.platform.post_locale_key(): {
+                    "title": "",
+                    "content": paragraphs,
+                }
+            });
+
+            serde_json::json!({
+                "receive_id": recipient,
+                "msg_type": "post",
+                "content": post.to_string(),
+            })
+        } else {
+            let text = serde_json::json!({ "text": content }).to_string();
+            serde_json::json!({
+                "receive_id": recipient,
+                "msg_type": "text",
+                "content": text,
+            })
+        }
     }
 
     fn message_reaction_url(&self, message_id: &str) -> String {
@@ -765,6 +845,18 @@ impl LarkChannel {
                         seen.insert(lark_msg.message_id.clone(), now);
                     }
 
+                    if self
+                        .maybe_handle_attachment_message(
+                            &lark_msg.message_id,
+                            &lark_msg.chat_id,
+                            &lark_msg.message_type,
+                            &lark_msg.content,
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+
                     // Decode content by type (mirrors clawdbot-feishu parsing)
                     let (text, post_mentioned_open_ids) = match lark_msg.message_type.as_str() {
                         "text" => {
@@ -999,6 +1091,136 @@ impl LarkChannel {
         Ok((status, parsed))
     }
 
+    async fn maybe_handle_attachment_message(
+        &self,
+        message_id: &str,
+        chat_id: &str,
+        message_type: &str,
+        content: &str,
+    ) -> bool {
+        let Some(attachment) = parse_lark_incoming_attachment(message_type, content) else {
+            return false;
+        };
+
+        let reply = match self
+            .download_and_persist_attachment(message_id, &attachment)
+            .await
+        {
+            Ok(path) => format!(
+                "已收到{}，未交给 Agent 自动处理。\n保存路径：{}\n\n如需继续处理，请把这个路径发给我，并说明要我做什么。",
+                attachment.kind.label(),
+                path.display()
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    "Lark: failed to persist {} attachment for message {}: {err}",
+                    attachment.kind.resource_type(),
+                    message_id
+                );
+                format!("已收到{}，但保存失败：{err}", attachment.kind.label())
+            }
+        };
+
+        if let Err(err) = self.send(&SendMessage::new(reply, chat_id)).await {
+            tracing::warn!(
+                "Lark: failed to send attachment receipt for message {}: {err}",
+                message_id
+            );
+        }
+
+        true
+    }
+
+    async fn download_and_persist_attachment(
+        &self,
+        message_id: &str,
+        attachment: &LarkIncomingAttachment,
+    ) -> anyhow::Result<PathBuf> {
+        let workspace = self
+            .workspace_dir
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("workspace_dir is not configured"))?;
+
+        let token = self.get_tenant_access_token().await?;
+        let url = self.message_resource_url(
+            message_id,
+            &attachment.file_key,
+            attachment.kind.resource_type(),
+        );
+
+        let response = self
+            .http_client()
+            .get(&url)
+            .header("Authorization", format!("Bearer {token}"))
+            .send()
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            anyhow::bail!("download failed: status={status}, body={body}");
+        }
+
+        let bytes = response.bytes().await?;
+        if bytes.is_empty() {
+            anyhow::bail!("download returned an empty body");
+        }
+
+        let output_path =
+            Self::resolve_workspace_attachment_output_path(workspace, attachment, message_id)
+                .await?;
+        let parent = output_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("attachment output path has no parent"))?;
+        tokio::fs::create_dir_all(parent).await?;
+
+        let temp_name = format!(
+            "{}.part",
+            output_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("attachment")
+        );
+        let temp_path = parent.join(temp_name);
+
+        let mut temp_file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&temp_path)
+            .await?;
+        temp_file.write_all(bytes.as_ref()).await?;
+        temp_file.flush().await?;
+        temp_file.sync_all().await?;
+        drop(temp_file);
+
+        tokio::fs::rename(&temp_path, &output_path).await?;
+        Ok(output_path)
+    }
+
+    async fn resolve_workspace_attachment_output_path(
+        workspace: &Path,
+        attachment: &LarkIncomingAttachment,
+        message_id: &str,
+    ) -> anyhow::Result<PathBuf> {
+        tokio::fs::create_dir_all(workspace).await?;
+        let workspace_root = tokio::fs::canonicalize(workspace)
+            .await
+            .unwrap_or_else(|_| workspace.to_path_buf());
+
+        let save_dir = workspace.join(LARK_ATTACHMENT_SAVE_SUBDIR);
+        tokio::fs::create_dir_all(&save_dir).await?;
+        let resolved_save_dir = tokio::fs::canonicalize(&save_dir).await?;
+
+        if !resolved_save_dir.starts_with(&workspace_root) {
+            anyhow::bail!(
+                "Lark attachment save directory escapes workspace: {}",
+                resolved_save_dir.display()
+            );
+        }
+
+        Ok(resolved_save_dir.join(build_lark_attachment_filename(attachment, message_id)))
+    }
+
     /// Parse an event callback payload and extract text messages
     pub fn parse_event_payload(&self, payload: &serde_json::Value) -> Vec<ChannelMessage> {
         let mut messages = Vec::new();
@@ -1135,13 +1357,7 @@ impl Channel for LarkChannel {
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let token = self.get_tenant_access_token().await?;
         let url = self.send_message_url();
-
-        let content = serde_json::json!({ "text": message.content }).to_string();
-        let body = serde_json::json!({
-            "receive_id": message.recipient,
-            "msg_type": "text",
-            "content": content,
-        });
+        let body = self.build_message_body(&message.recipient, &message.content);
 
         let (status, response) = self.send_text_once(&url, &token, &body).await?;
 
@@ -1220,6 +1436,35 @@ impl LarkChannel {
             }
 
             // Parse event messages
+            if let Some(event) = payload.get("event") {
+                let message_id = event
+                    .pointer("/message/message_id")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("");
+                let chat_id = event
+                    .pointer("/message/chat_id")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("");
+                let message_type = event
+                    .pointer("/message/message_type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("");
+                let content = event
+                    .pointer("/message/content")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("");
+
+                if !message_id.is_empty()
+                    && !chat_id.is_empty()
+                    && state
+                        .channel
+                        .maybe_handle_attachment_message(message_id, chat_id, message_type, content)
+                        .await
+                {
+                    return (StatusCode::OK, "ok").into_response();
+                }
+            }
+
             let messages = state.channel.parse_event_payload(&payload);
             if !messages.is_empty() {
                 if let Some(message_id) = payload
@@ -1571,6 +1816,98 @@ fn parse_post_content(content: &str) -> Option<String> {
     parse_post_content_details(content).map(|details| details.text)
 }
 
+fn parse_lark_incoming_attachment(
+    message_type: &str,
+    content: &str,
+) -> Option<LarkIncomingAttachment> {
+    let parsed = serde_json::from_str::<serde_json::Value>(content).ok()?;
+
+    match message_type {
+        "image" => parsed
+            .get("image_key")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|file_key| LarkIncomingAttachment {
+                kind: LarkIncomingAttachmentKind::Image,
+                file_key: file_key.to_string(),
+                file_name: parsed
+                    .get("file_name")
+                    .or_else(|| parsed.get("name"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
+            }),
+        "file" => parsed
+            .get("file_key")
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|file_key| LarkIncomingAttachment {
+                kind: LarkIncomingAttachmentKind::File,
+                file_key: file_key.to_string(),
+                file_name: parsed
+                    .get("file_name")
+                    .or_else(|| parsed.get("name"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
+            }),
+        _ => None,
+    }
+}
+
+fn build_lark_attachment_filename(attachment: &LarkIncomingAttachment, message_id: &str) -> String {
+    let message_component =
+        sanitize_lark_attachment_component(message_id).unwrap_or_else(|| "message".to_string());
+
+    if let Some(file_name) = attachment
+        .file_name
+        .as_deref()
+        .and_then(sanitize_lark_attachment_filename)
+    {
+        return format!("{message_component}_{file_name}");
+    }
+
+    format!(
+        "{kind}_{message_component}.{ext}",
+        kind = attachment.kind.resource_type(),
+        ext = attachment.kind.default_extension()
+    )
+}
+
+fn sanitize_lark_attachment_component(value: &str) -> Option<String> {
+    let sanitized: String = value
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(LARK_ATTACHMENT_FILENAME_MAX_CHARS)
+        .collect();
+
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        None
+    } else {
+        Some(sanitized)
+    }
+}
+
+fn sanitize_lark_attachment_filename(file_name: &str) -> Option<String> {
+    let basename = Path::new(file_name).file_name()?.to_str()?.trim();
+    if basename.is_empty() || basename == "." || basename == ".." {
+        return None;
+    }
+
+    sanitize_lark_attachment_component(basename)
+}
+
+fn should_send_as_post(content: &str) -> bool {
+    content.contains("```")
+}
+
 /// Remove `@_user_N` placeholder tokens injected by Feishu in group chats.
 fn strip_at_placeholders(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
@@ -1630,6 +1967,7 @@ fn should_respond_in_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn with_bot_open_id(ch: LarkChannel, bot_open_id: &str) -> LarkChannel {
         ch.set_resolved_bot_open_id(Some(bot_open_id.to_string()));
@@ -1654,6 +1992,74 @@ mod tests {
     fn lark_channel_name() {
         let ch = make_channel();
         assert_eq!(ch.name(), "lark");
+    }
+
+    #[test]
+    fn lark_with_workspace_dir_sets_field() {
+        let ch = make_channel().with_workspace_dir(PathBuf::from("/tmp/lark-workspace"));
+        assert_eq!(
+            ch.workspace_dir.as_deref(),
+            Some(Path::new("/tmp/lark-workspace"))
+        );
+    }
+
+    #[test]
+    fn lark_parse_image_attachment_payload() {
+        let attachment =
+            parse_lark_incoming_attachment("image", r#"{"image_key":"img_v3_123"}"#).unwrap();
+        assert_eq!(attachment.kind, LarkIncomingAttachmentKind::Image);
+        assert_eq!(attachment.file_key, "img_v3_123");
+        assert!(attachment.file_name.is_none());
+    }
+
+    #[test]
+    fn lark_parse_file_attachment_payload() {
+        let attachment = parse_lark_incoming_attachment(
+            "file",
+            r#"{"file_key":"file_v3_123","file_name":"report.pdf"}"#,
+        )
+        .unwrap();
+        assert_eq!(attachment.kind, LarkIncomingAttachmentKind::File);
+        assert_eq!(attachment.file_key, "file_v3_123");
+        assert_eq!(attachment.file_name.as_deref(), Some("report.pdf"));
+    }
+
+    #[test]
+    fn lark_attachment_filename_strips_traversal() {
+        let attachment = LarkIncomingAttachment {
+            kind: LarkIncomingAttachmentKind::File,
+            file_key: "file_key".into(),
+            file_name: Some("../../secret.txt".into()),
+        };
+        assert_eq!(
+            build_lark_attachment_filename(&attachment, "om_message"),
+            "om_message_secret.txt"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_attachment_output_path_stays_in_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let attachment = LarkIncomingAttachment {
+            kind: LarkIncomingAttachmentKind::Image,
+            file_key: "img_key".into(),
+            file_name: Some("capture.png".into()),
+        };
+
+        let path = LarkChannel::resolve_workspace_attachment_output_path(
+            workspace.path(),
+            &attachment,
+            "om_1",
+        )
+        .await
+        .unwrap();
+        let root = tokio::fs::canonicalize(workspace.path()).await.unwrap();
+
+        assert!(path.starts_with(root.join("temp_files")));
+        assert_eq!(
+            path.file_name().and_then(|value| value.to_str()),
+            Some("om_1_capture.png")
+        );
     }
 
     #[test]
@@ -1897,6 +2303,32 @@ mod tests {
     }
 
     #[test]
+    fn lark_parse_file_message_skipped_from_agent_pipeline() {
+        let ch = LarkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "token".into(),
+            None,
+            vec!["*".into()],
+            true,
+        );
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_user" } },
+                "message": {
+                    "message_type": "file",
+                    "content": "{\"file_key\":\"file_v3_123\",\"file_name\":\"report.pdf\"}",
+                    "chat_id": "oc_chat"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload);
+        assert!(msgs.is_empty());
+    }
+
+    #[test]
     fn lark_parse_empty_text_skipped() {
         let ch = LarkChannel::new(
             "id".into(),
@@ -1985,6 +2417,34 @@ mod tests {
         let msgs = ch.parse_event_payload(&payload);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].content, "Hello world 🌍");
+    }
+
+    #[test]
+    fn lark_parse_text_message_preserves_code_fences() {
+        let ch = LarkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "token".into(),
+            None,
+            vec!["*".into()],
+            true,
+        );
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_user" } },
+                "message": {
+                    "message_type": "text",
+                    "content": "{\"text\":\"```rust\\nfn main() {}\\n```\"}",
+                    "chat_id": "oc_chat",
+                    "create_time": "1000"
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].content, "```rust\nfn main() {}\n```");
     }
 
     #[test]
@@ -2233,6 +2693,69 @@ mod tests {
             }
         });
         assert_eq!(ch.parse_event_payload(&bot_mention_payload).len(), 1);
+    }
+
+    #[test]
+    fn lark_build_message_body_uses_post_for_code_fences() {
+        let ch = LarkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "token".into(),
+            None,
+            vec!["*".into()],
+            true,
+        );
+
+        let body = ch.build_message_body("oc_chat", "```rust\nfn main() {}\n```");
+
+        assert_eq!(
+            body.get("receive_id").and_then(|v| v.as_str()),
+            Some("oc_chat")
+        );
+        assert_eq!(body.get("msg_type").and_then(|v| v.as_str()), Some("post"));
+
+        let content = body
+            .get("content")
+            .and_then(|v| v.as_str())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .unwrap();
+
+        let paragraphs = content
+            .get("en_us")
+            .and_then(|v| v.get("content"))
+            .and_then(|v| v.as_array())
+            .unwrap();
+
+        assert_eq!(paragraphs.len(), 3);
+        assert_eq!(paragraphs[0][0]["text"], "```rust");
+        assert_eq!(paragraphs[1][0]["text"], "fn main() {}");
+        assert_eq!(paragraphs[2][0]["text"], "```");
+    }
+
+    #[test]
+    fn lark_build_message_body_keeps_plain_text_as_text() {
+        let ch = LarkChannel::new(
+            "id".into(),
+            "secret".into(),
+            "token".into(),
+            None,
+            vec!["*".into()],
+            true,
+        );
+
+        let body = ch.build_message_body("oc_chat", "hello");
+
+        assert_eq!(body.get("msg_type").and_then(|v| v.as_str()), Some("text"));
+        assert_eq!(
+            body.get("content")
+                .and_then(|v| v.as_str())
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                .and_then(|json| json
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)),
+            Some("hello".to_string())
+        );
     }
 
     #[test]
